@@ -14,7 +14,6 @@ import zipfile
 from collections import deque
 from collections.abc import Callable
 from contextlib import contextmanager
-from dataclasses import dataclass
 from pathlib import Path
 from threading import Condition, Event, Lock, Thread
 import numpy as np
@@ -42,8 +41,6 @@ RING_SECONDS = 1.2
 BLOCK_SECONDS = FRAME_DURATION_MS / 1000
 STT_TIMEOUT = 1.5
 GOOGLE_STT_URL = "https://www.google.com/speech-api/v2/recognize"
-HIGH_PASS_HZ = 90.0
-CALIBRATION_BLOCKS = math.ceil(0.5 / BLOCK_SECONDS)
 COMMAND_PROMPT = (
     "Нексус, открой телеграм, хром, ютуб, громкость, яркость, "
     "заряд батареи, загрузка процессора, выключи, поставь на паузу"
@@ -61,72 +58,17 @@ def _normalize_input(audio: np.ndarray, rms: float, *,
                      gain_limit: float = MAX_INPUT_GAIN) -> tuple[np.ndarray, float]:
     if rms == 0.0:
         return audio, 1.0
+    peak = float(np.max(np.abs(audio)))
     gain = min(gain_limit, max(1.0, TARGET_RMS / rms))
-    return _soft_limit(audio * gain), gain
-
-
-def _soft_limit(amplified: np.ndarray) -> np.ndarray:
-    if not amplified.size or np.max(np.abs(amplified)) <= 0.7:
-        return amplified
+    if peak * gain <= 0.7:
+        return audio * gain, gain
+    amplified = audio * gain
     magnitude = np.abs(amplified)
     # Compress only peaks above the knee, with a smooth approach to the ceiling.
     knee = 0.7
     headroom = NORMALIZED_PEAK - knee
     compressed = knee + headroom * np.tanh((magnitude - knee) / headroom)
-    return np.copysign(np.where(magnitude > knee, compressed, magnitude), amplified)
-
-
-@dataclass(frozen=True)
-class AudioFrame:
-    samples: np.ndarray
-    rms: float
-    impulse: bool
-
-
-class HighPass:
-    """First-order high-pass with continuous state across microphone blocks."""
-
-    def __init__(self) -> None:
-        self.previous_input = 0.0
-        self.previous_output = 0.0
-        self.coefficient = math.exp(-2 * math.pi * HIGH_PASS_HZ / SAMPLE_RATE)
-        self.powers = self.coefficient ** np.arange(1, round(SAMPLE_RATE * BLOCK_SECONDS) + 2)
-
-    def apply(self, audio: np.ndarray) -> AudioFrame:
-        if not audio.size:
-            return AudioFrame(audio, 0.0, False)
-        powers = self.powers[:audio.size]
-        differences = np.diff(audio, prepend=self.previous_input)
-        output = powers * (self.previous_output + np.cumsum(differences * self.coefficient / powers))
-        self.previous_input = float(audio[-1])
-        self.previous_output = float(output[-1])
-        filtered = output.astype(np.float32)
-        rms = float(np.sqrt(np.mean(np.square(filtered))))
-        magnitude = np.abs(filtered)
-        impulse = bool(rms >= SILENCE_RMS_THRESHOLD and magnitude.max() > 6 * rms
-                       and np.count_nonzero(magnitude >= rms) < 0.11 * filtered.size)
-        return AudioFrame(filtered, rms, impulse)
-
-
-class NoiseProfile:
-    def __init__(self) -> None:
-        self.calibration: list[float] = []
-        self.floor = 0.0
-
-    @property
-    def threshold(self) -> float:
-        return max(SILENCE_RMS_THRESHOLD, self.floor * 1.6)
-
-    def observe(self, frame: AudioFrame) -> None:
-        if len(self.calibration) < CALIBRATION_BLOCKS:
-            if not frame.impulse:
-                self.calibration.append(frame.rms)
-                if len(self.calibration) == CALIBRATION_BLOCKS:
-                    self.floor = float(np.percentile(self.calibration, 30))
-                    logger.info("Mic calibration noise_rms=%.1f threshold=%.1f",
-                                self.floor * 32768, self.threshold * 32768)
-        elif not frame.impulse and frame.rms <= self.threshold:
-            self.floor = 0.97 * self.floor + 0.03 * frame.rms
+    return np.copysign(np.where(magnitude > knee, compressed, magnitude), amplified), gain
 
 def ensure_vosk_model(model_dir: Path = VOSK_MODEL_DIR, model_url: str = VOSK_MODEL_URL) -> Path:
     if model_dir.is_dir():
@@ -157,7 +99,7 @@ class AudioRing:
     """Fixed-size queue indexed by block number, written by PortAudio."""
 
     def __init__(self) -> None:
-        self._blocks: deque[AudioFrame] = deque(maxlen=round(RING_SECONDS / BLOCK_SECONDS))
+        self._blocks: deque[bytes] = deque(maxlen=round(RING_SECONDS / BLOCK_SECONDS))
         self._ready = Condition()
         self._next = 0
 
@@ -166,13 +108,13 @@ class AudioRing:
         with self._ready:
             return self._next
 
-    def push(self, data: AudioFrame) -> None:
+    def push(self, data: bytes) -> None:
         with self._ready:
             self._blocks.append(data)
             self._next += 1
             self._ready.notify()
 
-    def read(self, cursor: int, *events: tuple[Event | None, bool]) -> tuple[int, AudioFrame] | None:
+    def read(self, cursor: int, *events: tuple[Event | None, bool]) -> tuple[int, bytes] | None:
         deadline = time.monotonic() + 1.5
         with self._ready:
             while True:
@@ -217,7 +159,7 @@ class Listener:
             os.chdir(original_cwd)
         self.whisper_model: WhisperModel | None = None
         self.whisper_options = (model_size, device, compute_type)
-        self.command_threshold = SILENCE_RMS_THRESHOLD
+        self.command_noise_floor = 0.0
         self._ring = AudioRing()
         self._audio_start = 0
         self._wake_end = 0
@@ -306,15 +248,11 @@ class Listener:
         """Keep one input stream open across wake word, command, and barge-in."""
         self._ring = AudioRing()
         overflow = Event()
-        filter_ = HighPass()
-        self.noise = NoiseProfile()
 
         def on_audio(data, frames, timing, status) -> None:
             if status.input_overflow:
                 overflow.set()
-                filter_.previous_input = filter_.previous_output = 0.0
-            raw = np.frombuffer(data, dtype="<i2").astype(np.float32) / 32768.0
-            self._ring.push(filter_.apply(self._resample(raw, self.input_rate)))
+            self._ring.push(bytes(data))
 
         with sd.RawInputStream(
             device=self.input_device, samplerate=self.input_rate,
@@ -330,6 +268,10 @@ class Listener:
             finally:
                 self._stream_open = False
                 self.level_callback(0.0)
+
+    def _samples(self, data: bytes) -> tuple[np.ndarray, float]:
+        raw = np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
+        return _center_and_measure(self._resample(raw, self.input_rate))
 
     def wait_for_wake_word(self, stop_event: Event | None = None,
                            active_event: Event | None = None) -> bool:
@@ -347,30 +289,24 @@ class Listener:
         cursor = origin = self._ring.next
         decoders = create_decoders()
         level_log_at = 0.0
-        gain = 1.0
+        recent_levels: deque[float] = deque(maxlen=100)
         while (item := self._ring.read(cursor, (stop_event, True), (active_event, False))) is not None:
-            index, frame = item
+            index, data = item
             if index != cursor:
                 origin = index
                 decoders = create_decoders()
-                gain = 1.0
+                recent_levels.clear()
             cursor = index + 1
-            self.noise.observe(frame)
-            self.level_callback(frame.rms)
-            above_noise = not frame.impulse and frame.rms >= self.noise.threshold
-            target_gain = min(MAX_INPUT_GAIN, max(1.0, TARGET_RMS / frame.rms)) if above_noise else 1.0
-            next_gain = gain + (target_gain - gain) * (0.65 if target_gain < gain else 0.25)
-            curve = np.linspace(gain, next_gain, frame.samples.size, dtype=np.float32)
-            noise_gain = 1.0 if above_noise else (0.12 if frame.impulse else 0.45)
-            amplified = _soft_limit(frame.samples * curve * noise_gain)
-            gain = next_gain
+            samples, level = self._samples(data)
+            self.level_callback(level)
+            amplified, gain = _normalize_input(samples, level)
+            recent_levels.append(level)
             now = time.monotonic()
             if now >= level_log_at:
                 if self._overflow.is_set():
                     logger.warning("PortAudio reported an input overflow.")
                     self._overflow.clear()
-                logger.info("Wake mic input RMS=%.1f threshold=%.1f gain=%.1fx (int16 scale)",
-                            frame.rms * 32768, self.noise.threshold * 32768, gain)
+                logger.info("Wake mic input RMS=%.1f gain=%.1fx (int16 scale)", level * 32768, gain)
                 level_log_at = now + 5
             chunk = np.rint(amplified * 32768.0).astype("<i2").tobytes()
             for mode, recognizer in decoders.items():
@@ -389,7 +325,7 @@ class Listener:
                 estimated = origin + round(end_seconds / BLOCK_SECONDS) if end_seconds is not None else earliest
                 self._wake_end = min(cursor, max(earliest, estimated))
                 self._audio_start = max(earliest, self._wake_end - 4) if end_seconds is not None else earliest
-                self.command_threshold = self.noise.threshold
+                self.command_noise_floor = float(np.percentile(recent_levels, 25)) if len(recent_levels) >= 10 else 0.0
                 logger.info("Wake word detected (%s): %r, retained audio=%.0f ms, timed=%s",
                             mode, text, (cursor - self._audio_start) * BLOCK_SECONDS * 1000,
                             end_seconds is not None)
@@ -402,10 +338,9 @@ class Listener:
         frames: list[np.ndarray] = []
         silence_needed = math.ceil(SILENCE_DURATION_SECONDS / BLOCK_SECONDS)
         speech_frames = silence_frames = 0
-        consecutive_voice = 0
         first_speech = 0
         cue_sent = False
-        threshold = self.command_threshold
+        threshold = max(SILENCE_RMS_THRESHOLD, self.command_noise_floor * 1.35)
         cursor = self._audio_start
         capture_started = time.perf_counter()
         self._status("listening")
@@ -413,18 +348,17 @@ class Listener:
             item = self._ring.read(cursor, (stop_event, True), (active_event, False))
             if item is None:
                 return np.empty(0, dtype=np.float32)
-            index, frame = item
+            index, data = item
             cursor = index + 1
-            self.level_callback(frame.rms)
-            frames.append(frame.samples * 0.2 if frame.impulse else frame.samples)
+            mono, rms = self._samples(data)
+            self.level_callback(rms)
+            frames.append(mono)
             if index < self._wake_end:
                 continue
-            voiced = not frame.impulse and frame.rms >= threshold
-            consecutive_voice = consecutive_voice + 1 if voiced else 0
-            if consecutive_voice >= 2:
+            if rms >= threshold:
                 if not speech_frames:
-                    first_speech = len(frames) - 2
-                speech_frames += 2 if consecutive_voice == 2 else 1
+                    first_speech = len(frames) - 1
+                speech_frames += 1
                 silence_frames = 0
             elif speech_frames:
                 silence_frames += 1

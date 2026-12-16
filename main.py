@@ -252,8 +252,10 @@ class NexusApp:
     def _record_command(self) -> str:
         if not self.active.is_set() or self.shutdown.is_set():
             return ""
+        # A continuous phrase may contain no silence between the name and command.
+        threading.Thread(target=self._beep, name="nexus-ready-cue", daemon=True).start()
         try:
-            text = self.listener.listen_and_transcribe(self.shutdown, self.active, self._beep)
+            text = self.listener.listen_and_transcribe(self.shutdown, self.active)
             if text and self.active.is_set() and not self.shutdown.is_set():
                 self.log.info("Распознано: %s", text)
                 self.events.put(("turn", ("user", text)))
@@ -290,7 +292,6 @@ class NexusApp:
             from core.speaker import Speaker
 
             self.brain = Brain(confirm_power=self._confirm_power)
-            self.brain.warmup()
             self.listener = Listener(status_callback=self._set_status, level_callback=self._set_level)
             self.speaker = Speaker()
             threading.Thread(target=self.listener.warmup, name="nexus-stt-warmup", daemon=True).start()
@@ -303,12 +304,16 @@ class NexusApp:
             self._set_status("error")
             return
 
+        index_started = False
         while not self.shutdown.is_set():
             if not self.active.is_set():
                 self.active.wait(0.2)
                 continue
             try:
                 with self.listener.capture():
+                    if not index_started:
+                        self.brain.warmup()
+                        index_started = True
                     self._run_session()
             except Exception:
                 self.log.exception("Ошибка потока микрофона.")
