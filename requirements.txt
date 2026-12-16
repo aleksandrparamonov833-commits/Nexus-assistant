@@ -1,0 +1,15 @@
+faster-whisper>=1.1.0
+sounddevice>=0.5.0
+numpy>=1.26.0
+edge-tts>=7.0.0
+vosk>=0.3.45
+openai>=1.68.0
+python-dotenv>=1.0.1
+pycaw
+screen-brightness-control
+psutil
+pyperclip
+pystray
+Pillow
+customtkinter>=5.2.2
+SpeechRecognition>=3.14

@@ -1,0 +1,35 @@
+# Local settings and credentials
+.env*
+!/.env.example
+*.env
+secrets/
+.secrets/
+credentials/
+.credentials/
+*secrets.*
+*credentials.*
+*api_key*
+*api-key*
+*apikey*
+*.pem
+*.key
+*.p12
+*.pfx
+*.kdbx
+*.token
+
+# Builds, Python environments and temporary files
+dist/
+build/
+.venv/
+.tmp/
+__pycache__/
+*.py[cod]
+*.spec
+
+# Logs, downloaded models and generated audio
+logs/
+*.log
+models/
+vosk-model*
+/assets/cache_tts/
