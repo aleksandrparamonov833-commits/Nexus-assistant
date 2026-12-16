@@ -15,12 +15,11 @@ from collections import deque
 from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
-from threading import Condition, Event, Lock, Thread
+from threading import Condition, Event
 import numpy as np
 import sounddevice as sd
 import speech_recognition as sr
-from openai import APIError, OpenAI
-from faster_whisper import WhisperModel
+from openai import APIConnectionError, APIError, APIStatusError, OpenAI
 from vosk import KaldiRecognizer, Model, SetLogLevel
 from config import (
     APP_DIR, CHANNELS, COMMAND_START_TIMEOUT_SECONDS, FRAME_DURATION_MS, GROQ_API_KEY, INPUT_DEVICE, OFFLINE_STT, MAX_RECORDING_SECONDS, MIN_SPEECH_SECONDS,
@@ -35,16 +34,20 @@ WAKE_ALIASES = WAKE_WORDS | set(WAKE_GRAMMAR[:-1]) | {"моксус", "мекс�
 WAKE_SIMILARITY = 0.72
 TARGET_RMS = 0.08
 MAX_INPUT_GAIN = 10.0
-MAX_COMMAND_GAIN = 16.0
 NORMALIZED_PEAK = 0.95
 RING_SECONDS = 1.2
 BLOCK_SECONDS = FRAME_DURATION_MS / 1000
-STT_TIMEOUT = 1.5
+GOOGLE_STT_TIMEOUT = 2.0
+GROQ_STT_TIMEOUT = 4.0
+STT_PEAK = 10 ** (-3 / 20)
 GOOGLE_STT_URL = "https://www.google.com/speech-api/v2/recognize"
 COMMAND_PROMPT = (
-    "Нексус, открой телеграм, хром, ютуб, громкость, яркость, "
-    "заряд батареи, загрузка процессора, выключи, поставь на паузу"
+    "Нексус, открой телеграм, хром, ютуб, вс код, проводник, громкость, яркость, заряд батареи, пауза"
 )
+
+
+class SpeechServiceUnavailable(RuntimeError):
+    """Online recognition services could not handle the audio."""
 
 
 def _center_and_measure(audio: np.ndarray) -> tuple[np.ndarray, float]:
@@ -69,6 +72,21 @@ def _normalize_input(audio: np.ndarray, rms: float, *,
     headroom = NORMALIZED_PEAK - knee
     compressed = knee + headroom * np.tanh((magnitude - knee) / headroom)
     return np.copysign(np.where(magnitude > knee, compressed, magnitude), amplified), gain
+
+
+def _normalize_for_stt(audio: np.ndarray, speech_rms: float, threshold: float) -> tuple[np.ndarray, float]:
+    if not audio.size or speech_rms < threshold:
+        return audio, 1.0
+    peak = float(np.quantile(np.abs(audio), 0.995))
+    if peak == 0.0:
+        return audio, 1.0
+    gain = STT_PEAK / peak
+    amplified = audio * gain
+    magnitude = np.abs(amplified)
+    knee = STT_PEAK * 0.85
+    headroom = STT_PEAK - knee
+    limited = knee + headroom * np.tanh((magnitude - knee) / headroom)
+    return np.copysign(np.where(magnitude > knee, limited, magnitude), amplified), gain
 
 def ensure_vosk_model(model_dir: Path = VOSK_MODEL_DIR, model_url: str = VOSK_MODEL_URL) -> Path:
     if model_dir.is_dir():
@@ -102,25 +120,41 @@ class AudioRing:
         self._blocks: deque[bytes] = deque(maxlen=round(RING_SECONDS / BLOCK_SECONDS))
         self._ready = Condition()
         self._next = 0
+        self._paused = False
 
     @property
     def next(self) -> int:
         with self._ready:
             return self._next
 
-    def push(self, data: bytes) -> None:
+    def push(self, data) -> None:
         with self._ready:
-            self._blocks.append(data)
+            if self._paused:
+                return
+            self._blocks.append(bytes(data))
             self._next += 1
             self._ready.notify()
+
+    def pause(self) -> None:
+        with self._ready:
+            self._paused = True
+            self._ready.notify_all()
+
+    def clear(self) -> None:
+        with self._ready:
+            self._blocks.clear()
+
+    def resume(self) -> None:
+        with self._ready:
+            self._paused = False
 
     def read(self, cursor: int, *events: tuple[Event | None, bool]) -> tuple[int, bytes] | None:
         deadline = time.monotonic() + 1.5
         with self._ready:
             while True:
-                if any(event is not None and event.is_set() == value for event, value in events):
+                if self._paused or any(event is not None and event.is_set() == value for event, value in events):
                     return None
-                if cursor < self._next:
+                if self._blocks and cursor < self._next:
                     cursor = max(cursor, self._next - len(self._blocks))
                     return cursor, self._blocks[cursor - (self._next - len(self._blocks))]
                 remaining = deadline - time.monotonic()
@@ -157,20 +191,19 @@ class Listener:
             self.wake_model = Model(model_path.name)
         finally:
             os.chdir(original_cwd)
-        self.whisper_model: WhisperModel | None = None
+        self.whisper_model = None
         self.whisper_options = (model_size, device, compute_type)
         self.command_noise_floor = 0.0
         self._ring = AudioRing()
         self._audio_start = 0
         self._wake_end = 0
         self._stream_open = False
-        self._whisper_lock = Lock()
-        self._retry_online_at = 0.0
+        self._decoders: dict[str, KaldiRecognizer] = {}
         self.google = sr.Recognizer()
-        self.google.operation_timeout = STT_TIMEOUT
+        self.google.operation_timeout = GOOGLE_STT_TIMEOUT
         self.groq = (
             OpenAI(api_key=GROQ_API_KEY, base_url="https://api.groq.com/openai/v1",
-                   timeout=STT_TIMEOUT, max_retries=0)
+                   timeout=5.0, max_retries=0)
             if GROQ_API_KEY and not OFFLINE_STT else None
         )
         missing_words = [word for word in WAKE_GRAMMAR if self.wake_model.vosk_model_find_word(word) < 0]
@@ -245,14 +278,14 @@ class Listener:
 
     @contextmanager
     def capture(self):
-        """Keep one input stream open across wake word, command, and barge-in."""
+        """Keep one device open across commands."""
         self._ring = AudioRing()
         overflow = Event()
 
         def on_audio(data, frames, timing, status) -> None:
             if status.input_overflow:
                 overflow.set()
-            self._ring.push(bytes(data))
+            self._ring.push(data)
 
         with sd.RawInputStream(
             device=self.input_device, samplerate=self.input_rate,
@@ -268,6 +301,28 @@ class Listener:
             finally:
                 self._stream_open = False
                 self.level_callback(0.0)
+
+    @contextmanager
+    def pause_for_playback(self):
+        self._ring.pause()
+        self.level_callback(0.0)
+        try:
+            yield
+        finally:
+            try:
+                self._ring.clear()
+                for recognizer in self._decoders.values():
+                    try:
+                        recognizer.Reset()
+                    except Exception:
+                        logger.exception("Vosk reset failed; rebuilding recognizer.")
+                self._decoders.clear()
+                self._audio_start = self._wake_end = self._ring.next
+                self.command_noise_floor = 0.0
+                self._overflow.clear()
+            finally:
+                self._ring.resume()
+            logger.info("Microphone ring and Vosk reset after playback.")
 
     def _samples(self, data: bytes) -> tuple[np.ndarray, float]:
         raw = np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
@@ -288,6 +343,7 @@ class Listener:
             raise RuntimeError("Поток микрофона не открыт.")
         cursor = origin = self._ring.next
         decoders = create_decoders()
+        self._decoders = decoders
         level_log_at = 0.0
         recent_levels: deque[float] = deque(maxlen=100)
         while (item := self._ring.read(cursor, (stop_event, True), (active_event, False))) is not None:
@@ -295,6 +351,7 @@ class Listener:
             if index != cursor:
                 origin = index
                 decoders = create_decoders()
+                self._decoders = decoders
                 recent_levels.clear()
             cursor = index + 1
             samples, level = self._samples(data)
@@ -333,14 +390,13 @@ class Listener:
         return False
 
     def record_until_silence(self, stop_event: Event | None = None,
-                             active_event: Event | None = None,
-                             ready_signal: Callable[[], None] | None = None) -> np.ndarray:
+                             active_event: Event | None = None) -> np.ndarray:
         frames: list[np.ndarray] = []
         silence_needed = math.ceil(SILENCE_DURATION_SECONDS / BLOCK_SECONDS)
         speech_frames = silence_frames = 0
         first_speech = 0
-        cue_sent = False
-        threshold = max(SILENCE_RMS_THRESHOLD, self.command_noise_floor * 1.35)
+        voiced_rms = 0.0
+        threshold = max(SILENCE_RMS_THRESHOLD, self.command_noise_floor * 1.22)
         cursor = self._audio_start
         capture_started = time.perf_counter()
         self._status("listening")
@@ -359,6 +415,7 @@ class Listener:
                 if not speech_frames:
                     first_speech = len(frames) - 1
                 speech_frames += 1
+                voiced_rms = max(voiced_rms, rms)
                 silence_frames = 0
             elif speech_frames:
                 silence_frames += 1
@@ -366,9 +423,6 @@ class Listener:
                     break
             elif (index - self._wake_end) * BLOCK_SECONDS >= COMMAND_START_TIMEOUT_SECONDS:
                 break
-            elif ready_signal and not cue_sent and index >= self._wake_end + 6 and cursor >= self._ring.next:
-                cue_sent = True
-                Thread(target=ready_signal, name="nexus-ready-cue", daemon=True).start()
         self.level_callback(0.0)
         logger.info("Capture elapsed_ms=%.1f silence_ms=%.0f raw_threshold=%.1f speech_ms=%.0f",
                     (time.perf_counter() - capture_started) * 1000,
@@ -379,56 +433,62 @@ class Listener:
         padding = round(0.18 / BLOCK_SECONDS)
         end = len(frames) - max(0, silence_frames - padding)
         audio, rms = _center_and_measure(np.concatenate(frames[max(0, first_speech - padding):end]))
-        audio, gain = _normalize_input(audio, rms, gain_limit=MAX_COMMAND_GAIN)
-        logger.info("Command mic input RMS=%.1f gain=%.1fx (int16 scale)", rms * 32768, gain)
+        audio, gain = _normalize_for_stt(audio, voiced_rms, threshold)
+        logger.info("STT normalization input_rms=%.1f gain=%.1fx peak_dbfs=%.1f",
+                    rms * 32768, gain, 20 * math.log10(max(1e-9, float(np.max(np.abs(audio))))))
         return audio
 
-    def warmup(self) -> None:
-        try:
-            self._offline_model()
-        except Exception:
-            logger.exception("Could not preload offline STT model.")
+    def _offline_model(self):
+        if self.whisper_model is None:
+            from faster_whisper import WhisperModel
 
-    def _offline_model(self) -> WhisperModel:
-        with self._whisper_lock:
-            if self.whisper_model is None:
-                size, device, compute_type = self.whisper_options
-                local_model = APP_DIR / "models" / f"faster-whisper-{size}"
-                model_source = str(local_model) if (local_model / "model.bin").is_file() else size
-                self.whisper_model = WhisperModel(model_source, device=device, compute_type=compute_type,
-                                                   local_files_only=True, cpu_threads=4)
+            size, device, compute_type = self.whisper_options
+            local_model = APP_DIR / "models" / f"faster-whisper-{size}"
+            model_source = str(local_model) if (local_model / "model.bin").is_file() else size
+            self.whisper_model = WhisperModel(model_source, device=device, compute_type=compute_type,
+                                              local_files_only=True, cpu_threads=4)
         return self.whisper_model
 
     def _transcribe(self, audio: np.ndarray) -> tuple[str, str]:
-        if not OFFLINE_STT and time.monotonic() >= self._retry_online_at:
-            started_at = time.perf_counter()
-            provider = "groq" if self.groq else "google"
-            pcm = np.rint(audio * 32768.0).astype("<i2").tobytes()
-            data = sr.AudioData(pcm, SAMPLE_RATE, 2)
-            try:
-                if self.groq:
+        if OFFLINE_STT:
+            segments, _ = self._offline_model().transcribe(
+                audio, language=self.language, beam_size=1, vad_filter=True,
+                condition_on_previous_text=False, initial_prompt=COMMAND_PROMPT,
+            )
+            return " ".join(segment.text.strip() for segment in segments).strip(), "whisper-tiny"
+        pcm = np.rint(audio * 32768.0).astype("<i2").tobytes()
+        data = sr.AudioData(pcm, SAMPLE_RATE, 2)
+        if self.groq is not None:
+            wav = data.get_wav_data()
+            for attempt in range(1, 3):
+                started = time.perf_counter()
+                try:
                     result = self.groq.audio.transcriptions.create(
-                        file=("command.wav", data.get_wav_data()), model="whisper-large-v3-turbo",
-                        language="ru", prompt=COMMAND_PROMPT, temperature=0,
+                        file=("command.wav", wav), model="whisper-large-v3-turbo",
+                        language="ru", prompt=COMMAND_PROMPT, temperature=0, timeout=GROQ_STT_TIMEOUT,
                     )
-                    return result.text, provider
-                return self.google.recognize_google(data, language="ru-RU", endpoint=GOOGLE_STT_URL), provider
-            except sr.UnknownValueError:
-                logger.info("STT provider=%s no match; trying local tiny.", provider)
-            except (sr.RequestError, APIError, OSError) as error:
-                self._retry_online_at = time.monotonic() + 15
-                logger.warning("STT provider=%s online_failed elapsed_ms=%.1f type=%s",
-                               provider, (time.perf_counter() - started_at) * 1000, type(error).__name__)
-        segments, _ = self._offline_model().transcribe(
-            audio, language=self.language, beam_size=1, vad_filter=True,
-            condition_on_previous_text=False, initial_prompt=COMMAND_PROMPT,
-        )
-        return " ".join(segment.text.strip() for segment in segments).strip(), "whisper-tiny"
+                    return result.text, "groq"
+                except APIError as error:
+                    logger.warning("STT Groq attempt=%d elapsed_ms=%.1f error=%s",
+                                   attempt, (time.perf_counter() - started) * 1000, type(error).__name__)
+                    retryable = isinstance(error, APIConnectionError) or (
+                        isinstance(error, APIStatusError) and (
+                            error.status_code in {408, 409, 429} or error.status_code >= 500
+                        )
+                    )
+                    if not retryable:
+                        break
+            logger.info("STT falling back from Groq to Google.")
+        try:
+            return self.google.recognize_google(data, language="ru-RU", endpoint=GOOGLE_STT_URL), "google"
+        except sr.UnknownValueError:
+            return "", "google-no-match"
+        except (sr.RequestError, OSError) as error:
+            raise SpeechServiceUnavailable("Сервисы распознавания речи недоступны. Попробуйте ещё раз.") from error
 
     def listen_and_transcribe(self, stop_event: Event | None = None,
-                              active_event: Event | None = None,
-                              ready_signal: Callable[[], None] | None = None) -> str:
-        audio = self.record_until_silence(stop_event, active_event, ready_signal)
+                              active_event: Event | None = None) -> str:
+        audio = self.record_until_silence(stop_event, active_event)
         if audio.size == 0:
             return ""
         self._status("thinking")

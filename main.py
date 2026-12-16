@@ -227,7 +227,7 @@ class NexusApp:
                 self.window.toggle_button.configure(state="disabled")
             self.displayed = (phase, active)
         level, when = self.mic_sample
-        mic_active = phase in {"waiting", "listening", "speaking"} and time.monotonic() - when < 0.4
+        mic_active = phase in {"waiting", "listening"} and time.monotonic() - when < 0.4
         self.window.show_level(level, mic_active)
         self.window.after(65, self._poll)
 
@@ -254,36 +254,30 @@ class NexusApp:
             return ""
         # A continuous phrase may contain no silence between the name and command.
         threading.Thread(target=self._beep, name="nexus-ready-cue", daemon=True).start()
-        try:
-            text = self.listener.listen_and_transcribe(self.shutdown, self.active)
-            if text and self.active.is_set() and not self.shutdown.is_set():
-                self.log.info("Распознано: %s", text)
-                self.events.put(("turn", ("user", text)))
-                return text
-        except Exception:
-            self.log.exception("Ошибка записи или распознавания речи.")
+        text = self.listener.listen_and_transcribe(self.shutdown, self.active)
+        if text and self.active.is_set() and not self.shutdown.is_set():
+            self.log.info("Распознано: %s", text)
+            self.events.put(("turn", ("user", text)))
+            return text
         return ""
 
-    def _speak_with_barge_in(self, text: str, *, fast: bool, cue: str | None) -> str:
+    def _speak_response(self, text: str, *, local: bool, cue: str | None) -> bool:
         if self.shutdown.is_set() or not self.active.is_set():
-            return ""
+            return False
         self._set_status("speaking")
-        speech = self.speaker.speak(text, local=fast, cue=cue)
-        if speech is None:
-            return ""
-        speech_done = threading.Event()
-
-        def signal_when_done() -> None:
-            speech.join()
-            speech_done.set()
-
-        threading.Thread(target=signal_when_done, name="nexus-speech-watch", daemon=True).start()
-        wake = self.listener.wait_for_wake_word(stop_event=speech_done, active_event=self.active)
-        if wake and not self.shutdown.is_set():
-            self.log.info("Barge-in: wake word detected during speech.")
-            self.speaker.stop()
-            return self._record_command()
-        return ""
+        with self.listener.pause_for_playback():
+            speech = self.speaker.speak(text, local=local, cue=cue)
+            if speech is None:
+                return True
+            deadline = time.monotonic() + 48.0
+            while speech.is_alive():
+                if self.shutdown.is_set() or not self.active.is_set() or time.monotonic() >= deadline:
+                    self.speaker.stop()
+                    self.log.warning("Audio playback cancelled or exceeded its deadline.")
+                    speech.join(timeout=0.25)
+                    return False
+                speech.join(timeout=0.08)
+            return True
 
     def _run(self) -> None:
         try:
@@ -294,7 +288,6 @@ class NexusApp:
             self.brain = Brain(confirm_power=self._confirm_power)
             self.listener = Listener(status_callback=self._set_status, level_callback=self._set_level)
             self.speaker = Speaker()
-            threading.Thread(target=self.listener.warmup, name="nexus-stt-warmup", daemon=True).start()
             threading.Thread(target=self.speaker.warmup, name="nexus-tts-cache", daemon=True).start()
             self.log.info("NEXUS готов к работе.")
         except Exception:
@@ -321,30 +314,45 @@ class NexusApp:
                 self.shutdown.wait(1)
 
     def _run_session(self) -> None:
-        command = ""
+        from core.listener import SpeechServiceUnavailable
+
         while self.active.is_set() and not self.shutdown.is_set():
-            if not command:
-                self._set_status("waiting")
-                wake = self.listener.wait_for_wake_word(self.shutdown, self.active)
-                command = self._record_command() if wake else ""
-            if not command or not self.active.is_set() or self.shutdown.is_set():
-                command = ""
+            self._set_status("waiting")
+            if not self.listener.wait_for_wake_word(self.shutdown, self.active):
                 continue
-            self._set_status("thinking")
-            started = time.perf_counter()
+            cycle_started = time.perf_counter()
+            outcome = "error"
             try:
-                answer = self.brain.respond(command)
+                command = self._record_command()
+                if not self.active.is_set() or self.shutdown.is_set():
+                    outcome = "cancelled"
+                    continue
+                if not command:
+                    outcome = "no-speech"
+                    continue
+                self._set_status("thinking")
+                started = time.perf_counter()
+                try:
+                    answer = self.brain.respond(command)
+                    route = self.brain.last_route
+                    cue = self.brain.last_cue
+                except Exception:
+                    self.log.exception("Ошибка при обращении к модели.")
+                    answer = "Не удалось обработать запрос. Проверьте журнал NEXUS."
+                    route, cue = "error", None
+                self.log.info("Brain route=%s elapsed_ms=%.1f", route, (time.perf_counter() - started) * 1000)
+                self.events.put(("turn", ("assistant", answer)))
+                spoken = self._speak_response(answer, local=route != "gemini", cue=cue)
+                outcome = "ok" if spoken else "audio-interrupted"
+            except SpeechServiceUnavailable as error:
+                outcome = "stt-unavailable"
+                self.log.warning("%s", error)
+                self.events.put(("turn", ("assistant", str(error))))
             except Exception:
-                self.log.exception("Ошибка при обращении к модели.")
-                answer = "Не удалось обработать запрос. Проверьте журнал NEXUS."
-            route = self.brain.last_route
-            self.log.info("Brain route=%s elapsed_ms=%.1f", route, (time.perf_counter() - started) * 1000)
-            self.events.put(("turn", ("assistant", answer)))
-            try:
-                command = self._speak_with_barge_in(answer, fast=route == "fast-path", cue=self.brain.last_cue)
-            except Exception:
-                self.log.exception("Ошибка прослушивания во время озвучивания.")
-                command = ""
+                self.log.exception("Ошибка цикла команды.")
+            finally:
+                self.log.info("[CYCLE END] outcome=%s elapsed_ms=%.1f",
+                              outcome, (time.perf_counter() - cycle_started) * 1000)
 
     def run(self) -> None:
         self.window.after(0, self._poll)

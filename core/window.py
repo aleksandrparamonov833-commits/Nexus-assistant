@@ -101,7 +101,7 @@ class NexusWindow(ctk.CTk):
     def set_status(self, status: str, *, active: bool) -> None:
         label, color = STATUSES[status]
         self.status_label.configure(text=label, text_color=color)
-        mic_active = status in {"waiting", "listening", "speaking"}
+        mic_active = status in {"waiting", "listening"}
         self.mic_label.configure(text="Микрофон активен" if mic_active else "Микрофон выключен")
         self.toggle_button.configure(text="Пауза" if active else "Слушать")
         if not mic_active:

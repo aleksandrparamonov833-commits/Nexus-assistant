@@ -123,7 +123,7 @@ class Brain:
                     display_url, display_model, ENV_PATH, ENV_PATH.is_file())
         if not LLM_API_KEY:
             raise RuntimeError("Не задан OPENAI_API_KEY в .env.")
-        self.client = OpenAI(api_key=LLM_API_KEY, base_url=LLM_BASE_URL)
+        self.client = OpenAI(api_key=LLM_API_KEY, base_url=LLM_BASE_URL, timeout=5.0, max_retries=0)
         self.model = LLM_MODEL
         self.tool_schemas, self.functions = load_tools()
         if confirm_power is not None:

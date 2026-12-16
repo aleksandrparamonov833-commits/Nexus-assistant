@@ -11,6 +11,7 @@ import uuid
 from pathlib import Path
 
 import edge_tts
+from aiohttp import ClientError
 from config import APP_DIR, TTS_VOICE
 
 logger = logging.getLogger("nexus.tts")
@@ -67,9 +68,8 @@ class Speaker:
     def __init__(self, voice: str = TTS_VOICE) -> None:
         self.voice = voice
         self._lock = threading.Lock()
-        self._active_alias: str | None = None
+        self._playback_lock = threading.Lock()
         self._cancel_current: threading.Event | None = None
-        self._threads: set[threading.Thread] = set()
         self.cache_dir = APP_DIR / "assets" / "cache_tts" / f"{voice}-fast"
         self.windows_cache = APP_DIR / "assets" / "cache_tts" / "windows-ru"
 
@@ -94,21 +94,14 @@ class Speaker:
         )
         with self._lock:
             self._cancel_current = cancelled
-            self._threads.add(thread)
         thread.start()
         return thread
 
     def stop(self) -> None:
         with self._lock:
             cancel = self._cancel_current
-            alias = self._active_alias
             if cancel:
                 cancel.set()
-        if alias:
-            try:
-                self._mci(f"stop {alias}")
-            except RuntimeError:
-                pass  # The playback thread may have closed the alias concurrently.
 
     def _worker(self, text: str, cue: str | None, local: bool,
                 cancelled: threading.Event, started: float) -> None:
@@ -127,7 +120,13 @@ class Speaker:
                 source = "windows"
                 self._speak_windows(text, cancelled, started)
             else:
-                asyncio.run(self._synthesize_and_play(text, cancelled, started))
+                try:
+                    asyncio.run(self._synthesize_and_play(text, cancelled, started))
+                except (OSError, TimeoutError, ClientError, edge_tts.exceptions.EdgeTTSException):
+                    if not cancelled.is_set():
+                        source = "windows"
+                        logger.warning("Edge TTS unavailable; using Windows speech.", exc_info=True)
+                        self._speak_windows(text, cancelled, started)
         except Exception:
             if not cancelled.is_set():
                 logger.exception("TTS playback failed source=%s", source)
@@ -135,7 +134,6 @@ class Speaker:
             logger.info("TTS source=%s elapsed_ms=%.1f cancelled=%s",
                         source, (time.perf_counter() - started) * 1000, cancelled.is_set())
             with self._lock:
-                self._threads.discard(threading.current_thread())
                 if self._cancel_current is cancelled:
                     self._cancel_current = None
 
@@ -144,7 +142,7 @@ class Speaker:
         try:
             with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as temp:
                 temp_path = temp.name
-            await asyncio.wait_for(edge_tts.Communicate(text, self.voice).save(temp_path), timeout=12)
+            await asyncio.wait_for(edge_tts.Communicate(text, self.voice).save(temp_path), timeout=6)
             if not cancelled.is_set():
                 self._play_file(temp_path, cancelled, started, "edge")
         finally:
@@ -160,41 +158,71 @@ class Speaker:
         from comtypes.client import CreateObject
 
         comtypes.CoInitialize()
+        voice = russian = None
         try:
             voice = CreateObject("SAPI.SpVoice", dynamic=True)
-            russian = voice.GetVoices("Language=419")
-            if russian.Count:
-                voice.Voice = russian.Item(0)
+            try:
+                russian = voice.GetVoices("Language=419", "")
+                if russian.Count:
+                    voice.Voice = russian.Item(0)
+            except comtypes.COMError:
+                logger.debug("Russian SAPI voice selection unavailable.", exc_info=True)
             if not cancelled.is_set():
                 voice.Speak(text, 1)
                 logger.info("TTS playback_start source=windows elapsed_ms=%.1f", (time.perf_counter() - started) * 1000)
+                deadline = time.monotonic() + 40.0
                 while not voice.WaitUntilDone(40):
-                    if cancelled.is_set():
+                    if cancelled.is_set() or time.monotonic() >= deadline:
                         voice.Speak("", 3)
                         break
         finally:
+            del russian, voice
             comtypes.CoUninitialize()
 
+    def _close_all(self) -> None:
+        try:
+            self._mci("close all")
+        except RuntimeError:
+            logger.debug("MCI close all returned an error.", exc_info=True)
+
     def _play_file(self, path: str, cancelled: threading.Event, started: float, source: str) -> None:
+        if not self._playback_lock.acquire(timeout=1.0):
+            raise TimeoutError("Previous audio device is still busy.")
         alias = "nexus_" + uuid.uuid4().hex
         driver = "waveaudio" if path.lower().endswith(".wav") else "mpegvideo"
-        self._mci(f'open "{os.path.abspath(path)}" type {driver} alias {alias}')
-        with self._lock:
-            self._active_alias = alias
+        opened = False
         try:
+            if cancelled.is_set():
+                return
+            self._close_all()
+            self._mci(f'open "{os.path.abspath(path)}" type {driver} alias {alias}')
+            opened = True
+            try:
+                self._mci(f"set {alias} time format milliseconds")
+                length = int(self._mci(f"status {alias} length", query=True)) / 1000
+            except (RuntimeError, ValueError):
+                length = 40.0
+            deadline = time.monotonic() + min(40.0, length + 3.0)
             if cancelled.is_set():
                 return
             self._mci(f"play {alias}")
             logger.info("TTS playback_start source=%s elapsed_ms=%.1f", source, (time.perf_counter() - started) * 1000)
             while not cancelled.wait(0.05):
+                if time.monotonic() >= deadline:
+                    logger.warning("MCI playback exceeded its expected duration.")
+                    break
                 status = self._mci(f"status {alias} mode", query=True)
                 if status not in {"playing", "seeking"}:
                     break
         finally:
-            self._mci(f"close {alias}")
-            with self._lock:
-                if self._active_alias == alias:
-                    self._active_alias = None
+            try:
+                if opened:
+                    try:
+                        self._mci(f"close {alias}")
+                    except RuntimeError:
+                        self._close_all()
+            finally:
+                self._playback_lock.release()
 
     @staticmethod
     def _mci(command: str, query: bool = False) -> str:
