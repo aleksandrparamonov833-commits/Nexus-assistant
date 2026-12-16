@@ -13,6 +13,7 @@ from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 from config import APP_PATHS
+from skills.app_launcher import APP_INDEX, app_name
 
 logger = logging.getLogger("nexus.apps")
 
@@ -32,6 +33,8 @@ APP_ALIASES = {
     "brave": "Brave",
     "opera": "Opera",
     "steam": "Steam",
+    "discord": "Discord",
+    "capcut": "CapCut",
     "telegram": "Telegram",
     "vscode": "Visual Studio Code",
     "explorer": "Проводник",
@@ -49,6 +52,8 @@ APP_NAMES = {
     "telegram": ("телеграм", "телеграмм", "telegram desktop"),
     "vscode": ("vs code", "visual studio code", "код", "вс код"),
     "steam": ("стим",),
+    "discord": ("дискорд",),
+    "capcut": ("капкут", "капукат", "кап кат"),
     "explorer": ("windows explorer", "file explorer"),
     "terminal": ("windows terminal", "терминал"),
     "notepad": ("notepad",),
@@ -59,6 +64,7 @@ APP_EXECUTABLES = {
     "brave": "brave.exe", "opera": "opera.exe", "telegram": "Telegram.exe",
     "vscode": "Code.exe", "steam": "steam.exe", "explorer": "explorer.exe",
     "terminal": "wt.exe", "notepad": "notepad.exe", "calculator": "calc.exe",
+    "discord": "Discord.exe", "capcut": "CapCut.exe",
 }
 INSTALL_PATHS = {
     "chrome": ("Google/Chrome/Application/chrome.exe",),
@@ -69,6 +75,8 @@ INSTALL_PATHS = {
     "telegram": ("Telegram Desktop/Telegram.exe", "Telegram/Telegram.exe"),
     "vscode": ("Microsoft VS Code/Code.exe", "VS Code/Code.exe"),
     "steam": ("Steam/steam.exe",),
+    "discord": ("Discord/Discord.exe",),
+    "capcut": ("CapCut/CapCut.exe", "CapCut/Apps/CapCut.exe"),
 }
 APP_PROTOCOLS = {"telegram": "tg://", "steam": "steam://open/main"}
 
@@ -102,10 +110,6 @@ TOOL_SCHEMAS = [
             "action": {"type": "string", "enum": list(MEDIA_KEYS), "description": "Действие с медиа."}
         }, "required": ["action"], "additionalProperties": False}}},
 ]
-
-def _name_key(name: str) -> str:
-    return " ".join(re.findall(r"[^\W_]+", name.casefold()))
-
 
 def _configured_path(value: str) -> str | None:
     path = os.path.expandvars(os.path.expanduser(value.strip().strip('"')))
@@ -151,7 +155,7 @@ def _start_menu_shortcuts(names: set[str]):
             continue
         programs = Path(folder) / "Microsoft/Windows/Start Menu/Programs"
         for shortcut in sorted(programs.rglob("*.lnk")):
-            if _name_key(shortcut.stem) in names and shortcut.is_file():
+            if app_name(shortcut.stem) in names and shortcut.is_file():
                 yield str(shortcut)
 
 
@@ -159,6 +163,10 @@ def _app_targets(app: str, names: set[str]):
     configured = _configured_path(APP_PATHS.get(app, ""))
     if configured:
         yield configured, False
+    for name in sorted(names):
+        for target in APP_INDEX.find(name):
+            if os.path.isfile(target):
+                yield target, target.casefold().endswith(".lnk")
     executable = APP_EXECUTABLES.get(app)
     if executable:
         for path in _registry_paths(executable):
@@ -183,13 +191,13 @@ def open_app(app: str) -> dict[str, object]:
     label = app.strip()
     if not label or len(label) > 100 or re.search(r'[/\\:"<>|\x00-\x1f]', label):
         return {"ok": False, "message": "Укажите название приложения Windows."}
-    requested = _name_key(label)
+    requested = app_name(label)
     app = next((
         key for key, name in APP_ALIASES.items()
-        if requested in {_name_key(value) for value in (key, name, *APP_NAMES.get(key, ()))}
+        if requested in {app_name(value) for value in (key, name, *APP_NAMES.get(key, ()))}
     ), requested)
     label = APP_ALIASES.get(app, label)
-    names = {_name_key(value) for value in (label, app, *APP_NAMES.get(app, ()))}
+    names = {app_name(value) for value in (label, app, *APP_NAMES.get(app, ()))}
     seen = set()
     for target, shell in _app_targets(app, names):
         key = target.casefold()

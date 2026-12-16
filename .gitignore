@@ -33,3 +33,4 @@ logs/
 models/
 vosk-model*
 /assets/cache_tts/
+app_index.json

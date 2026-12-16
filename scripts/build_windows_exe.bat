@@ -44,7 +44,7 @@ if exist "%WHISPER%\model.bin" (
 )
 set "TTS=%ROOT%\assets\cache_tts"
 set "TTS_DEST=%ROOT%\dist\NEXUS\assets\cache_tts"
-if exist "%TTS%\ru-RU-DmitryNeural\*.mp3" (
+if exist "%TTS%\ru-RU-DmitryNeural-fast\*.mp3" (
   if not exist "%TTS_DEST%" mkdir "%TTS_DEST%"
   xcopy "%TTS%\*.mp3" "%TTS_DEST%\" /S /Y /I >nul
   if errorlevel 1 exit /b 1

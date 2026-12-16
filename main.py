@@ -290,6 +290,7 @@ class NexusApp:
             from core.speaker import Speaker
 
             self.brain = Brain(confirm_power=self._confirm_power)
+            self.brain.warmup()
             self.listener = Listener(status_callback=self._set_status, level_callback=self._set_level)
             self.speaker = Speaker()
             threading.Thread(target=self.listener.warmup, name="nexus-stt-warmup", daemon=True).start()

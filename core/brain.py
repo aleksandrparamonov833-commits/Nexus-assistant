@@ -6,7 +6,7 @@ import re
 import time
 from collections.abc import Callable
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 from openai import APIStatusError, OpenAI
 from config import (
     ENV_PATH, GEMINI_BASE_URL, LLM_API_KEY, LLM_BASE_URL, LLM_MAX_TOOL_ROUNDS, LLM_MODEL,
@@ -14,6 +14,7 @@ from config import (
 )
 from skills import load_tools
 from skills import system_control
+from skills.app_launcher import APP_INDEX
 
 logger = logging.getLogger("nexus.brain")
 
@@ -24,9 +25,14 @@ FAST_APPS = {
     "проводник": "explorer", "калькулятор": "calculator", "блокнот": "notepad",
     "vs code": "vscode", "vscode": "vscode", "вс код": "vscode", "ви эс код": "vscode",
     "visual studio code": "vscode", "steam": "steam", "стим": "steam",
+    "дискорд": "discord", "discord": "discord",
+    "капкут": "capcut", "капукат": "capcut", "кап кат": "capcut", "capcut": "capcut",
 }
 FAST_SITES = {"браузер": "https://www.google.com/", "ютуб": "https://www.youtube.com/",
-              "youtube": "https://www.youtube.com/", "ю туб": "https://www.youtube.com/"}
+              "youtube": "https://www.youtube.com/", "ю туб": "https://www.youtube.com/",
+              "гитхаб": "https://github.com/", "гит хаб": "https://github.com/", "github": "https://github.com/",
+              "гпт": "https://chatgpt.com/", "чат гпт": "https://chatgpt.com/", "chatgpt": "https://chatgpt.com/"}
+YOUTUBE_SEARCH_URL = "https://www.youtube.com/results?"
 LOCAL_SYSTEM = {
     "battery_status": system_control.battery_status,
     "current_time": system_control.current_time,
@@ -66,16 +72,26 @@ def _percentage(text: str) -> int | None:
 
 
 def parse_fast_command(text: str) -> tuple[str, dict[str, Any]] | None:
-    text = " ".join(text.casefold().replace("ё", "е").strip(" .,!?:;—").split())
-    text = re.sub(r"^пожалуйста[, ]+|[, ]+пожалуйста$", "", text)
+    clean = " ".join(text.strip(" .,!?:;—").split())
+    clean = re.sub(r"^пожалуйста[, ]+|[, ]+пожалуйста$", "", clean, flags=re.IGNORECASE)
+    text = clean.casefold().replace("ё", "е")
     if text in FAST_SHORTCUTS:
         return FAST_SHORTCUTS[text]
+    if match := re.fullmatch(r"(?:найди|поищи) на (?:ютубе?|ю тубе?|youtube) (.+)", text):
+        return "open_website", {"url": YOUTUBE_SEARCH_URL + urlencode({"search_query": clean[match.start(1):]})}
     if match := re.fullmatch(r"(?:открой|запусти) (.+)", text):
         target = match[1]
-        if target in FAST_APPS:
-            return "open_app", {"app": FAST_APPS[target]}
         if target in FAST_SITES:
             return "open_website", {"url": FAST_SITES[target]}
+        if target in FAST_APPS:
+            return "open_app", {"app": FAST_APPS[target]}
+        if APP_INDEX.find(target):
+            return "open_app", {"app": clean[match.start(1):]}
+        if (
+            re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,24}", target)
+            and target.rsplit(".", 1)[-1] not in {"exe", "lnk", "bat", "cmd", "msi"}
+        ):
+            return "open_website", {"url": f"https://{target}/"}
     if match := re.fullmatch(
         r"(?:установи |поставь )?(громкость|яркость) (?:на |до )?(.+?)(?:\s*%| процента?| процентов)?",
         text,
@@ -118,6 +134,9 @@ class Brain:
         self.last_route = "gemini"
         self.last_cue: str | None = None
 
+    def warmup(self) -> None:
+        APP_INDEX.start()
+
     def _complete(self, request: dict[str, Any]):
         while True:
             try:
@@ -149,6 +168,10 @@ class Brain:
             answer = result.get("message") or "Не удалось выполнить команду. Подробности в журнале."
             if result.get("ok") and name not in {"battery_status", "current_time", "lock_screen"}:
                 self.last_cue = "Открываю" if name in {"open_app", "open_website"} else "Готово"
+                if arguments.get("url", "").startswith(YOUTUBE_SEARCH_URL):
+                    self.last_cue = "Ищу на Ютубе"
+                elif name == "set_mute":
+                    self.last_cue = "Звук выключен" if result.get("muted") else "Звук включён"
             self._remember(user_text, answer)
             logger.info("FastPath tool=%s ok=%s", name, result.get("ok"))
             return answer
