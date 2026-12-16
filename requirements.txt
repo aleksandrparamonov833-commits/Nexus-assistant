@@ -10,6 +10,7 @@ screen-brightness-control
 psutil
 pyperclip
 pystray
+pywin32
 Pillow
 customtkinter>=5.2.2
 SpeechRecognition>=3.14

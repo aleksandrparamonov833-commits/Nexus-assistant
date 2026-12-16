@@ -13,7 +13,9 @@ from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 from config import APP_PATHS
-from skills.app_launcher import APP_INDEX, app_name
+from skills.app_launcher import (
+    APP_INDEX, APP_PROTOCOLS, TELEGRAM_STORE_URI, app_name, launch_kind, launch_telegram_store, target_priority,
+)
 
 logger = logging.getLogger("nexus.apps")
 
@@ -78,7 +80,6 @@ INSTALL_PATHS = {
     "discord": ("Discord/Discord.exe",),
     "capcut": ("CapCut/CapCut.exe", "CapCut/Apps/CapCut.exe"),
 }
-APP_PROTOCOLS = {"telegram": "tg://", "steam": "steam://open/main"}
 
 TOOL_SCHEMAS = [
     {"type": "function", "function": {
@@ -154,37 +155,35 @@ def _start_menu_shortcuts(names: set[str]):
         if not folder:
             continue
         programs = Path(folder) / "Microsoft/Windows/Start Menu/Programs"
-        for shortcut in sorted(programs.rglob("*.lnk")):
-            if app_name(shortcut.stem) in names and shortcut.is_file():
-                yield str(shortcut)
+        for extension in ("*.lnk", "*.url"):
+            for shortcut in sorted(programs.rglob(extension)):
+                if app_name(shortcut.stem) in names and shortcut.is_file():
+                    yield str(shortcut)
 
 
 def _app_targets(app: str, names: set[str]):
+    if app == "telegram" and (roaming := os.environ.get("APPDATA")):
+        yield str(Path(roaming) / "Telegram Desktop" / "Telegram.exe")
     configured = _configured_path(APP_PATHS.get(app, ""))
     if configured:
-        yield configured, False
-    for name in sorted(names):
-        for target in APP_INDEX.find(name):
-            if os.path.isfile(target):
-                yield target, target.casefold().endswith(".lnk")
+        yield configured
+    indexed = sorted(
+        (target for name in sorted(names) for target in APP_INDEX.find(name)), key=target_priority,
+    )
+    yield from (target for target in indexed if target_priority(target) == 0)
     executable = APP_EXECUTABLES.get(app)
     if executable:
-        for path in _registry_paths(executable):
-            yield path, False
+        yield from _registry_paths(executable)
         if path := shutil.which(executable):
-            yield path, False
-    for path in _standard_paths(app):
-        yield path, False
-    for shortcut in _start_menu_shortcuts(names):
-        yield shortcut, True
+            yield path
+    yield from _standard_paths(app)
+    yield from (target for target in indexed if target_priority(target) in {1, 2})
+    yield from _start_menu_shortcuts(names)
+    if app == "telegram":
+        yield TELEGRAM_STORE_URI
     uri = APP_PROTOCOLS.get(app)
     if uri:
-        try:
-            with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, urlsplit(uri).scheme) as key:
-                winreg.QueryValueEx(key, "URL Protocol")
-        except OSError:
-            return
-        yield uri, True
+        yield uri
 
 
 def open_app(app: str) -> dict[str, object]:
@@ -199,13 +198,20 @@ def open_app(app: str) -> dict[str, object]:
     label = APP_ALIASES.get(app, label)
     names = {app_name(value) for value in (label, app, *APP_NAMES.get(app, ()))}
     seen = set()
-    for target, shell in _app_targets(app, names):
+    attempted = False
+    for target in _app_targets(app, names):
         key = target.casefold()
         if key in seen:
             continue
         seen.add(key)
+        kind = launch_kind(target)
+        if kind is None:
+            continue
+        attempted = True
         try:
-            if shell:
+            if kind == "store":
+                launch_telegram_store()
+            elif kind != "exe":
                 os.startfile(target)
             else:
                 subprocess.Popen([target], close_fds=True)
@@ -214,7 +220,7 @@ def open_app(app: str) -> dict[str, object]:
         else:
             logger.info("App %r launched from %r", label, target)
             return {"ok": True, "message": f"Запускаю {label}."}
-    if seen:
+    if attempted:
         return {"ok": False, "message": f"Windows не удалось запустить {label}."}
     return {"ok": False, "message": f"Приложение {label} не найдено в Windows."}
 
